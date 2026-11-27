@@ -1,0 +1,94 @@
+name: goomer-java
+
+x-app-env: &app-env
+  APP_ENV: ${APP_ENV:-dev}
+  PORT: '8080'
+  DB_HOST: db
+  DB_PORT: '5432'
+  DB_NAME: ${DB_NAME:-goomer}
+  DB_USER: ${DB_USER:-goomer}
+  DB_PASSWORD: ${DB_PASSWORD:-goomer}
+  JWT_SECRET: ${JWT_SECRET:-dev-only-secret-troque-em-producao-32+}
+  APP_RESET_URL: ${APP_RESET_URL:-http://localhost:8092/reset-password}
+  MAIL_HOST: ${MAIL_HOST:-mailpit}
+  MAIL_PORT: ${MAIL_PORT:-1025}
+  MAIL_FROM: ${MAIL_FROM:-Goomer Menu <no-reply@goomer.local>}
+
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: ${DB_NAME:-goomer}
+      POSTGRES_USER: ${DB_USER:-goomer}
+      POSTGRES_PASSWORD: ${DB_PASSWORD:-goomer}
+    # Sem porta publicada no host (a 5432 costuma estar ocupada); acesse com `docker compose exec db psql -U goomer`.
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}']
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  # Roda as migrations do Flyway e o seed (a mesma imagem da API, com o comando `seed`) e encerra.
+  migrate:
+    build:
+      context: .
+      target: prod
+    image: goomer-java:prod
+    environment: *app-env
+    command: ['seed']
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: 'no'
+
+  api:
+    build:
+      context: .
+      target: prod
+    image: goomer-java:prod
+    environment: *app-env
+    ports:
+      - '8092:8080'
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      mailpit:
+        condition: service_started
+    restart: unless-stopped
+
+  mailpit:
+    image: axllent/mailpit:v1.27
+    ports:
+      - '8028:8025'
+
+  # Ferramentas e testes (perfil "test"): `docker compose --profile test run --rm test ./mvnw -B verify`.
+  # O Postgres dos testes de integração e ponta a ponta sobe via Testcontainers, pelo socket do Docker.
+  test:
+    profiles: ['test']
+    build:
+      context: .
+      target: build
+    image: goomer-java:build
+    user: '${UID:-1000}:${GID:-1000}'
+    group_add:
+      - ${DOCKER_GID:-999}
+    environment:
+      APP_ENV: test
+      MAILPIT_URL: http://mailpit:8025
+      MAIL_HOST: mailpit
+      HOME: /home/maven
+      MAVEN_CONFIG: /home/maven/.m2
+    volumes:
+      - .:/app
+      - m2:/home/maven/.m2
+      - /var/run/docker.sock:/var/run/docker.sock
+    depends_on:
+      mailpit:
+        condition: service_started
+
+volumes:
+  pgdata:
+  # Cache do ~/.m2 entre as execuções do serviço test.
+  m2:
